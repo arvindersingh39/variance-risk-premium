@@ -305,6 +305,10 @@ def run_split(data: pd.DataFrame, split_frac: float = 0.75, eom_estimation: bool
     if 'target' not in feats:
         raise ValueError('prepared features require target')
     endpoints = _availability(data, feats, built)
+    # Owner fix: provenance attrs (e.g. a DatetimeIndex) have been read; drop them so slicing and
+    # pd.concat do not compare array-valued attrs (pandas raises on the ambiguous truth value).
+    feats = feats.copy()
+    feats.attrs = {}
     numbered = {}
     for spec in MODELS.values():
         model_id = spec.number + (14 if spec.form == 'log' else 0)
