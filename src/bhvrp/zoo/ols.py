@@ -1,52 +1,74 @@
 """OLS and unnormalized-sum HC0/Bartlett HAC, with independent loops."""
 import numpy as np
+from .._validation import real_array, integer
+
+
+def _inputs(X, y):
+    X = real_array(X, 'X')
+    y = real_array(y, 'response/residual')
+    if X.ndim != 2 or min(X.shape) < 1 or y.shape != (X.shape[0],):
+        raise ValueError('require nonempty X[n,k] and response/residual[n]')
+    return X, y
+
+
+def _bread(X, u):
+    X, u = _inputs(X, u)
+    if np.linalg.lstsq(X, u, rcond=None)[2] != X.shape[1]:
+        raise ValueError('covariance requires full-column-rank X')
+    B = np.linalg.solve(X.T @ X, np.eye(X.shape[1]))
+    return X, u, B
+
+
+def _sandwich(B, S):
+    cov = B @ S @ B
+    return (cov + cov.T) * 0.5
 
 
 def ols(X: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Return beta [k] and residuals y-X@beta [n] using lstsq rcond=None.
-
-    Require finite float-convertible X[n,k],y[n], n,k>0. Rank deficiency
-    is permitted here (minimum-norm answer), unlike covariance routines.
-    No intercept is automatically added; never modify inputs.
-    """
-    raise NotImplementedError
+    """Minimum-norm least squares; no implicit intercept."""
+    X, y = _inputs(X, y)
+    beta = np.linalg.lstsq(X, y, rcond=None)[0]
+    return beta, y - X @ beta
 
 
 def nw_cov(X: np.ndarray, u: np.ndarray, lags: int = 44) -> np.ndarray:
-    """Return symmetric Bartlett HAC covariance [k,k], vectorized over t.
-
-    q=X*u[:,None]; S=q.T@q plus weighted lag cross-products and transposes.
-    B=solve(X.T@X,I); return B@S@B, symmetrized. No division by n and no
-    finite-sample adjustment. Weights are 1-l/(lags+1), even if lags>=n;
-    sum only l<=min(lags,n-1). Reject negative/noninteger lags (incl bool),
-    nonfinite/malformed arrays, or rank-deficient X (default lstsq cutoff).
-    """
-    raise NotImplementedError
+    """Bartlett HAC: raw sums, no n normalization or small-sample correction."""
+    lags = integer(lags, 'lags', 0)
+    X, u, B = _bread(X, u)
+    q = X * u[:, None]
+    S = q.T @ q
+    for lag in range(1, min(lags, len(u) - 1) + 1):
+        cross = q[lag:].T @ q[:-lag]
+        S += (1.0 - lag / (lags + 1.0)) * (cross + cross.T)
+    return _sandwich(B, S)
 
 
 def white_cov(X: np.ndarray, u: np.ndarray) -> np.ndarray:
-    """Return symmetric HC0 [k,k]: B@(sum x_t*x_t.T*u_t**2)@B.
-
-    Same validation and inverse convention as nw_cov; no small-sample
-    correction or normalization. Equivalent mathematically to HAC lag 0.
-    """
-    raise NotImplementedError
+    """HC0 sandwich with no degrees-of-freedom correction."""
+    X, u, B = _bread(X, u)
+    q = X * u[:, None]
+    return _sandwich(B, q.T @ q)
 
 
 def nw_cov_loop(X: np.ndarray, u: np.ndarray, lags: int = 44) -> np.ndarray:
-    """Return NW covariance using explicit observation/lag outer-product sums.
-
-    Match nw_cov validation, lag weights and unnormalized sandwich exactly.
-    Independently accumulate zero-lag and lagged terms, without calling
-    nw_cov or white_cov, for a textbook numerical comparison.
-    """
-    raise NotImplementedError
+    """Independent textbook sums over observations and lag pairs."""
+    lags = integer(lags, 'lags', 0)
+    X, u, B = _bread(X, u)
+    S = np.zeros((X.shape[1], X.shape[1]))
+    for t in range(len(u)):
+        S += u[t] ** 2 * np.outer(X[t], X[t])
+    for lag in range(1, min(lags, len(u) - 1) + 1):
+        cross = np.zeros_like(S)
+        for t in range(lag, len(u)):
+            cross += np.outer(X[t] * u[t], X[t-lag] * u[t-lag])
+        S += (1.0 - lag / (lags + 1.0)) * (cross + cross.T)
+    return _sandwich(B, S)
 
 
 def white_cov_loop(X: np.ndarray, u: np.ndarray) -> np.ndarray:
-    """Return HC0 via an explicit sum of u[t]**2*outer(X[t],X[t]).
-
-    Independently implement the sum, not by calling vectorized routines.
-    Match white_cov validation, full-rank inverse and symmetrization.
-    """
-    raise NotImplementedError
+    """Independent HC0 sum over observations."""
+    X, u, B = _bread(X, u)
+    S = np.zeros((X.shape[1], X.shape[1]))
+    for t in range(len(u)):
+        S += u[t] ** 2 * np.outer(X[t], X[t])
+    return _sandwich(B, S)

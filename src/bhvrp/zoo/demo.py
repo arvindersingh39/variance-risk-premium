@@ -1,43 +1,73 @@
 """Manual seeded diagnostics; invoke python -m bhvrp.zoo.demo."""
+import numpy as np
+import pandas as pd
+from .ols import ols, nw_cov, white_cov, nw_cov_loop, white_cov_loop
+from .fit import forecast_all, _se
+from .features import build_features, horizon_aggregates, neg_return_aggregate, target_rv22
+from .har_sim import simulate_har, har_regress, population_projection
 
 
 def run() -> None:
-    """Print all milestone diagnostics and return None; no assertions/files.
+    """Print seeded diagnostics, without assertions, data files or tuning."""
+    rng = np.random.default_rng(2025)
+    X = np.column_stack((np.ones(5000), rng.standard_normal((5000, 4))))
+    y = X @ np.array([1, .2, -.3, .1, .4]) + rng.standard_normal(5000)
+    beta, u = ols(X, y)
+    reference = np.linalg.lstsq(X, y, rcond=None)[0]
+    print('lstsq vs ols max abs difference:', np.max(np.abs(beta-reference)))
+    print('NW(44) SE vs loop max abs difference:',
+          np.max(np.abs(_se(nw_cov(X, u)) - _se(nw_cov_loop(X, u)))))
+    print('White SE vs loop max abs difference:',
+          np.max(np.abs(_se(white_cov(X, u)) - _se(white_cov_loop(X, u)))))
 
-    Regression fixture: default_rng(2025), n=5000; draw standard_normal
-    (5000,4), prepend intercept, then standard_normal(5000) errors; true
-    beta=[1,.2,-.3,.1,.4]. Compare .ols against independent lstsq and
-    NW(44)/White SEs against loop SEs, printing maximum absolute errors.
+    coefs = dict(c=.2, bd=.15, bw=.2, bm=.15)
+    rv = simulate_har(5000, coefs, 2026)
+    error1 = har_regress(rv, 1) - np.array([.2 + .09, .15, .2, .15])
+    print('HAR 1-day coefficient errors:', error1, 'max abs:', np.max(np.abs(error1)))
+    print('Computing million-day HAR projection (seed 2027)...', flush=True)
+    projection = population_projection(coefs, 2027)
+    error22 = har_regress(rv, 22) - projection
+    print('HAR 22-day-sum coefficient errors vs projection:', error22,
+          'max abs:', np.max(np.abs(error22)))
 
-    HAR fixture: coefs={c:.2,bd:.15,bw:.2,bm:.15}, simulate 5000 with
-    seed 2026; projection uses seed 2027 and 1,000,000 days. Print all
-    coefficient errors against [c+.09,bd,bw,bm] for horizon 1 and against
-    population_projection for horizon 22, including maxima. Do not tune
-    seeds, suppress errors or relabel a noisy projection as exact truth.
+    rv = simulate_har(5000, coefs, 2028)
+    rng = np.random.default_rng(2029)
+    fractions = rng.uniform(.05, .15, 5000)
+    return_multipliers = rng.standard_normal(5000)
+    vix_multipliers = rng.uniform(1.05, 1.15, 5000)
+    j = rv * fractions
+    daily = pd.DataFrame({'RV': rv, 'C': rv-j, 'J': j,
+                          'ret': np.sqrt(rv)*return_multipliers,
+                          'VIX': np.sqrt(12*22*rv)*vix_multipliers},
+                         index=pd.bdate_range('2000-01-03', periods=5000))
+    feats = build_features(daily)
+    print('Fitting and forecasting 31 models...', flush=True)
+    predictions = forecast_all(feats, np.arange(5000) < 3500)
+    common = predictions.notna().all(axis=1).to_numpy()
+    values = predictions.to_numpy()[common]
+    print('All-model forecast minimum on common complete rows:', np.min(values))
+    print('All-model nonpositive forecast count:', np.count_nonzero(values <= 0))
+    expected = {'m29': feats['vix2'].to_numpy(),
+                'm30': feats['rv22'].to_numpy(),
+                'm31': (0.5*feats['vix2'] + 0.5*feats['rv22']).to_numpy()}
+    for name, truth in expected.items():
+        valid = ~np.isnan(truth)
+        print(name, 'exact equality:', np.array_equal(predictions[name].to_numpy()[valid], truth[valid]))
 
-    Zoo fixture: independently simulate 5000 HAR days with seed 2028.
-    default_rng(2029) draws in order: uniform(.05,.15,5000) jump fractions,
-    standard_normal(5000) return multipliers, uniform(1.05,1.15,5000)
-    VIX multipliers. Use RV=path, J=RV*fraction, C=RV-J,
-    ret=sqrt(RV)*multiplier, VIX=sqrt(12*22*RV)*VIX_multiplier.
-    These direct daily inputs exercise the zoo, not M1's measure estimator;
-    real production daily C,J must always come from M1 unchanged.
-    Use a business-day index starting 2000-01-03; first 3500 positional
-    days form est_mask. Build features and forecast_all in default mode.
-    After successful forecast validation, print minimum across common
-    complete forecast rows (exclude warm-up NaNs), nonpositive counts,
-    and exact array equality for fixed models against direct formulas on
-    complete rows. Any invalid complete-row forecast must propagate the
-    API's FloatingPointError, not merely be counted or repaired; do not
-    catch it to continue with a partial table or tune the fixture to hide it.
+    x = np.arange(1, 26, dtype=np.float64)
+    for h, literal in ((1, 484.0), (5, 440.0), (22, 253.0)):
+        c = horizon_aggregates(x, h)
+        j = horizon_aggregates(2*x, h)
+        r = neg_return_aggregate(-x, h)
+        positive_r = neg_return_aggregate(x, h)
+        print(f'Hand fixture h={h}: C error={abs(c[21]-literal)}, '
+              f'J error={abs(j[21]-2*literal)}, r error={abs(r[21]+literal)}; '
+              f'NaN padding={np.isnan(c).sum()}, expected={h-1}; '
+              f'positive-return aggregate all zero={np.all(positive_r[~np.isnan(positive_r)] == 0)}')
+    target = target_rv22(x)
+    print('Hand target fixture error:', abs(target[0]-275.0),
+          'target NaN padding:', np.isnan(target).sum(), 'expected:', 22)
 
-    Hand fixture: x=arange(1,26), ret=-x. At t=21 the literal expected
-    horizon aggregates h=1,5,22 are 484,440,253; corresponding negative
-    returns are -484,-440,-253. Check both C=x and J=2*x (latter expected
-    values doubled); print absolute errors, including trailing target
-    fixture target_rv22(x)[0]=275 and NaN padding counts. Print that
-    neg_return_aggregate(x,h) is zero for valid windows. No output files,
-    timings, plots, acceptance assertions or external data are required.
-    Implementation should add the conventional module __main__ guard.
-    """
-    raise NotImplementedError
+
+if __name__ == '__main__':
+    run()
