@@ -1,16 +1,20 @@
-"""Daily realized measures in percent squared, with within-day threshold filtering."""
+"""Within-day realized measures in percent squared.
+
+The optional significance gate assumes constant intraday Gaussian volatility;
+it is not a stochastic-volatility-robust jump test.
+"""
 from __future__ import annotations
 from dataclasses import dataclass
 import numpy as np
+from scipy.special import log_ndtr, ndtri
+
+from ._validation import (real_array, integer, scalar, returns_array,
+                          overnight_array)
 
 
 @dataclass(frozen=True)
 class JumpSeparation:
-    """Daily arrays [N]; float64 percent squared, except Boolean jump_flag.
-
-    tbpv is the comparison TBPV including overnight squared only in continuous mode.
-    Frozen fields do not guarantee read-only NumPy buffers.
-    """
+    """Daily components; tbpv includes overnight only in continuous mode."""
     rv: np.ndarray
     tbpv: np.ndarray
     c: np.ndarray
@@ -20,10 +24,10 @@ class JumpSeparation:
 
 @dataclass(frozen=True)
 class LocalVarianceResult:
-    """Filter variance [M] percent squared, last kept mask, passes and convergence.
+    """Final variance, updated mask, pass count, and exact-mask convergence.
 
-    At a nonconverged cap, kept is the mask computed FROM returned variance,
-    not necessarily the mask used to compute that variance.
+    At a nonconverged cap, kept may differ from the mask producing variance.
+    Frozen attributes do not make array buffers read-only.
     """
     variance: np.ndarray
     kept: np.ndarray
@@ -32,76 +36,94 @@ class LocalVarianceResult:
 
 
 def to_percent_returns(log_price: np.ndarray) -> np.ndarray:
-    """Return float64 [N,M] percent returns, 100*diff(log_price, axis=1).
-
-    Input is finite dimensionless [N,M+1], M>=1. N=0 is allowed.
-    Do not difference across day boundaries or mutate input; invalid input raises ValueError.
-    """
-    raise NotImplementedError
+    """Convert finite [N,M+1] dimensionless prices to [N,M] percent returns."""
+    prices = real_array(log_price, 'log_price')
+    if prices.ndim != 2 or prices.shape[1] < 2:
+        raise ValueError('log_price must have shape [N,M+1] with M>=1')
+    return np.diff(prices, axis=1) * 100.0
 
 
 def realized_variance(r: np.ndarray, overnight: np.ndarray | None = None) -> np.ndarray:
-    """Return float64 daily RV [N] in percent squared: sum(r*r,axis=1)+o*o.
-
-    Finite r has shape [N,M], M>=1. Overnight is finite [N] percent,
-    or None for zeros; scalar broadcasting is forbidden. N=0 is allowed.
-    Invalid inputs raise ValueError; inputs are not modified.
-    """
-    raise NotImplementedError
+    """Daily sum of squared intraday and overnight percent returns."""
+    r = returns_array(r)
+    o = overnight_array(overnight, r.shape[0])
+    return np.sum(r * r, axis=1, dtype=np.float64) + o * o
 
 
 def local_variance_info(r: np.ndarray, L: int = 25, c_V: float = 3.0, max_iter: int = 50) -> LocalVarianceResult:
-    """Return local variances and exact-mask convergence diagnostics for one day.
-
-    r is finite nonempty [M] percent. L>=2, max_iter>=1 are integers,
-    c_V is finite positive. Invalid input raises ValueError.
-    Start with every return kept (equivalent to initial variance infinity).
-    In each synchronous pass, average squared kept returns with Gaussian weights
-    exp(-0.5*((k-j)/L)**2), |k-j|<=L, excluding offsets -1,0,1.
-    At zero denominator use the mean of ALL kept squared returns for the day,
-    or zero if none remain. Compute the next mask q<=c_V**2*variance.
-    Masks may re-admit observations: do not intersect with the preceding mask.
-    Stop at exact mask equality or max_iter; return the last variance and mask,
-    number of executed passes, and whether equality was reached on the last pass.
-    No return or weight is borrowed from another day. No input mutation.
-    """
-    raise NotImplementedError
+    """Synchronous Gaussian local filter, with whole-day fallback and diagnostics."""
+    r = real_array(r, 'r')
+    if r.ndim != 1 or r.size == 0:
+        raise ValueError('r must be a nonempty one-dimensional array')
+    L = integer(L, 'L', 2)
+    max_iter = integer(max_iter, 'max_iter', 1)
+    c_V = scalar(c_V, 'c_V', positive=True)
+    q = r * r
+    indices = np.arange(r.size)
+    offsets = np.abs(indices[:, None] - indices[None, :])
+    weights = np.exp(-0.5 * (offsets / L) ** 2)
+    weights[(offsets <= 1) | (offsets > L)] = 0.0
+    kept = np.ones(r.size, dtype=bool)
+    for iteration in range(1, max_iter + 1):
+        active_weights = weights * kept[None, :]
+        denominator = active_weights.sum(axis=1)
+        numerator = (active_weights * q[None, :]).sum(axis=1)
+        fallback = float(q[kept].mean()) if np.any(kept) else 0.0
+        variance = np.full(r.size, fallback, dtype=np.float64)
+        np.divide(numerator, denominator, out=variance, where=denominator > 0)
+        next_kept = q <= (c_V * c_V) * variance
+        converged = np.array_equal(next_kept, kept)
+        kept = next_kept
+        if converged:
+            break
+    return LocalVarianceResult(variance, kept, iteration, bool(converged))
 
 
 def local_variance(r: np.ndarray, L: int = 25, c_V: float = 3.0, max_iter: int = 50) -> np.ndarray:
-    """Return float64 local variance [M] percent squared via local_variance_info.
-
-    Identical parameters and validation; discard only its diagnostic fields.
-    """
-    raise NotImplementedError
+    """Return only the variance field of the shared filter engine."""
+    return local_variance_info(r, L, c_V, max_iter).variance
 
 
 def tbpv(r: np.ndarray, c: float = 3.0) -> np.ndarray:
-    """Return intraday threshold bipower variation [N] in percent squared.
-
-    Finite r is [N,M], M>=1; finite c>0. Invalid input raises ValueError.
-    For each day call local_variance with L=25,c_V=3,max_iter=50 (independent
-    of c), set theta=c*c*V, and use Z=abs(r) when r*r<=theta, otherwise
-    sqrt(theta)*phi(c)/(c*sf(c)). Evaluate the ratio using logphi/logsf.
-    Return (pi/2)*sum(Z[1:]*Z[:-1]); do not apply M/(M-1) or overnight terms.
-    M=1 gives zero; N=0 gives an empty array. No input mutation.
-    """
-    raise NotImplementedError
+    """Intraday threshold bipower variation, without finite-sample scaling."""
+    r = returns_array(r)
+    c = scalar(c, 'c', positive=True)
+    logphi = -0.5 * c * c - 0.5 * np.log(2.0 * np.pi)
+    h = np.exp(logphi - np.log(c) - log_ndtr(-c))
+    result = np.empty(r.shape[0], dtype=np.float64)
+    for t, day in enumerate(r):
+        variance = local_variance(day)
+        threshold = (c * c) * variance
+        z = np.abs(day).copy()
+        outlier = day * day > threshold
+        z[outlier] = np.sqrt(threshold[outlier]) * h
+        result[t] = (np.pi / 2.0) * np.sum(z[1:] * z[:-1])
+    return result
 
 
 def separate_jumps(r: np.ndarray, overnight: np.ndarray | None = None, overnight_in: str = 'jump', jump_test_alpha: float | None = 0.999) -> JumpSeparation:
-    """Return frozen daily RV, comparison TBPV, C, J and (J>0) arrays.
+    """Split RV into nonnegative jumps and continuous variance, optionally gated.
 
-    Units are percent squared. Validate r/overnight as for realized_variance.
-    overnight_in must be 'jump' or 'continuous'; alpha is None or finite in (0,1).
-    Compute intraday B=tbpv(r) and RVi=sum(r*r,axis=1). Comparison B includes
-    o**2 only for continuous mode. Jraw=max(RV-Bcomparison,0).
-    Intraday statistic is (RVi-B)/RVi/sqrt(((pi/2)**2+pi-5)/M), defined as
-    zero for RVi=0. If alpha is not None retain Jraw only when statistic is
-    strictly greater than norm.ppf(alpha). None gives the literal ungated rule.
-    C=RV-J; jump_flag is Boolean J>0. Returned tbpv is Bcomparison even if
-    the gate rejects. The gate ignores overnight and assumes constant intraday
-    Gaussian variance; zero intraday variance cannot pass the default gate.
-    Preserve empty day batches and do not modify inputs.
+    The gate always uses intraday RV and TBPV, including when overnight is
+    assigned to jumps. None selects the literal ungated positive-part rule.
     """
-    raise NotImplementedError
+    r = returns_array(r)
+    o = overnight_array(overnight, r.shape[0])
+    if not isinstance(overnight_in, str) or overnight_in not in ('jump', 'continuous'):
+        raise ValueError("overnight_in must be 'jump' or 'continuous'")
+    if jump_test_alpha is not None:
+        jump_test_alpha = scalar(jump_test_alpha, 'jump_test_alpha', positive=True)
+        if jump_test_alpha >= 1:
+            raise ValueError('jump_test_alpha must be in (0,1) or None')
+    rvi = np.sum(r * r, axis=1, dtype=np.float64)
+    rv = rvi + o * o
+    intraday_b = tbpv(r)
+    comparison_b = intraday_b + o * o if overnight_in == 'continuous' else intraday_b
+    j = np.maximum(rv - comparison_b, 0.0)
+    if jump_test_alpha is not None:
+        gamma = (np.pi / 2.0) ** 2 + np.pi - 5.0
+        statistic = np.zeros_like(rvi)
+        np.divide(rvi - intraday_b, rvi, out=statistic, where=rvi > 0)
+        statistic /= np.sqrt(gamma / r.shape[1])
+        j = np.where(statistic > ndtri(jump_test_alpha), j, 0.0)
+    return JumpSeparation(rv, comparison_b, rv - j, j, j > 0)
