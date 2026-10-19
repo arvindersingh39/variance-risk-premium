@@ -1,30 +1,14 @@
-"""Run M4 after M3 has persisted its explicit trusted-local handoff."""
-import argparse
-import logging
-import pickle
-from collections.abc import Mapping
-from bhvrp.m4 import run_m4
+"""Executable study entry point; no required inputs besides the three files."""
+from __future__ import annotations
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Consume a trusted pickle (never unpickle untrusted input) and run M4."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--stage', required=True, choices=['m4'])
-    parser.add_argument('--m3-handoff', required=True, help='Trusted local M3 pickle')
-    parser.add_argument('--seed', required=True, type=int)
-    parser.add_argument('--output-dir', required=True)
-    parser.add_argument('--n-draws', type=int, default=500)
-    args = parser.parse_args(argv)
-    logging.basicConfig(level=logging.INFO)
-    with open(args.m3_handoff, 'rb') as handle:
-        handoff = pickle.load(handle)
-    keys = ('logret', 'tbill3m', 'vix', 'first_stage', 'winners', 'frequency', 'tbill_units')
-    if not isinstance(handoff, Mapping) or any(key not in handoff for key in keys):
-        raise ValueError(f'M3 handoff must be a mapping containing {keys}')
-    run_m4(**{key: handoff[key] for key in keys}, seed=args.seed,
-           output_dir=args.output_dir, n_draws=args.n_draws)
-    return 0
+def main() -> None:
+    """Parse --bars,--vix,--tbill,--out required and --seed int default 0.
 
-
-if __name__ == '__main__':
-    raise SystemExit(main())
+    Set OMP_NUM_THREADS, OPENBLAS_NUM_THREADS, MKL_NUM_THREADS, NUMEXPR_NUM_THREADS
+    to 1 and MPLBACKEND=Agg before importing NumPy/pandas/study. Call
+    bhvrp.study.run_study and print its artifact manifest as JSON. Nonzero exit
+    on errors, preserving the named missing dependency/source in stderr.
+    Implementation must add the usual __main__ invocation for executable use.
+    """
+    raise NotImplementedError
