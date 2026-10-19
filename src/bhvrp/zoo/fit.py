@@ -90,7 +90,10 @@ def forecast(spec: ModelSpec, fit: FitResult | None,
             pred = X @ fit.beta
             if spec.form == 'log':
                 pred = np.exp(pred + fit.s2 / 2.0)
-    bad = ~np.isfinite(pred) | (pred <= 0)
+    # Owner fix (real data): a level OLS forecast can be non-positive (negative slopes, as the paper
+    # notes for VP in crises). Keep it raw, as the paper does; only non-finite values are errors.
+    # Log and fixed forecasts must stay positive.
+    bad = ~np.isfinite(pred) | ((pred <= 0) & (spec.form != 'level'))
     if np.any(bad):
         raise FloatingPointError(f'{spec.name}: invalid forecasts at rows {positions[bad].tolist()}')
     out[positions] = pred

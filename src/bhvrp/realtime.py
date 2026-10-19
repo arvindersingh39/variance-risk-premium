@@ -174,7 +174,8 @@ def signal_table(full: pd.DataFrame, rt: pd.DataFrame, vix2: pd.Series,
 
 def realtime_causality(design: pd.DataFrame, target: pd.Series, vix2: pd.Series,
                        models: tuple[int, ...], seed: int = 0, *,
-                       check_dates: pd.DatetimeIndex | None = None) -> dict[int, float]:
+                       check_dates: pd.DatetimeIndex | None = None,
+                       min_obs: int = 756) -> dict[int, float]:
     models = _validate(design, target, vix2, models)
     if check_dates is None:
         positions = np.arange(len(design))
@@ -186,7 +187,7 @@ def realtime_causality(design: pd.DataFrame, target: pd.Series, vix2: pd.Series,
             raise ValueError('check_dates outside calendar')
         positions.sort()
     cache = {}
-    baseline = _core(design, target, vix2, models, cache=cache)
+    baseline = _core(design, target, vix2, models, min_obs, cache=cache)
     rng = np.random.default_rng(seed)
     original = np.column_stack([design.to_numpy(dtype=float), target.to_numpy(dtype=float), vix2.to_numpy(dtype=float)])
     amplitudes = []
@@ -204,7 +205,7 @@ def realtime_causality(design: pd.DataFrame, target: pd.Series, vix2: pd.Series,
         p = pd.DataFrame(perturbed[:, :design.shape[1]], index=design.index, columns=design.columns)
         y = pd.Series(perturbed[:, -2], index=design.index)
         q = pd.Series(perturbed[:, -1], index=design.index)
-        rerun = _core(p, y, q, models, demand=[t], cache=cache)
+        rerun = _core(p, y, q, models, min_obs, demand=[t], cache=cache)
         for m in models:
             for var in ('cv', 'vp'):
                 c = f'{var}_{m}'

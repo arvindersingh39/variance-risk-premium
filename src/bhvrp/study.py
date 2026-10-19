@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 
-def run_study(bars: str, vix: str, tbill: str, out: str,
-              seed: int = 0) -> dict[str, str]:
+def run_study(bars: str, vix: str, tbill: str | None, out: str,
+              seed: int = 0, *, min_obs: int = 756, z_window: int = 756,
+              z_min: int = 252) -> dict[str, str]:
+    """Owner fix: bars may be parquet; tbill may be None (zero rate: raw, not excess, returns);
+    min_obs (usable days before the first real-time fit), z_window and z_min are settable."""
     import importlib
     import importlib.util
     from pathlib import Path
@@ -154,14 +157,14 @@ def run_study(bars: str, vix: str, tbill: str, out: str,
     finish('premia_and_predictability', s)
     s = stage('realtime')
     full = full_sample_signals(features, features['target'], vix_s**2)
-    rt = realtime_signals(features, features['target'], vix_s**2)
-    signals = signal_table(full, rt, vix_s**2)
+    rt = realtime_signals(features, features['target'], vix_s**2, min_obs=min_obs)
+    signals = signal_table(full, rt, vix_s**2, z_window=z_window, z_min=z_min)
     table('full_signals', full)
     table('realtime_signals', rt)
     table('signal_table', signals)
     finish('realtime', s)
     s = stage('diagnostics')
-    rt1000 = realtime_signals(features, features['target'], vix_s**2, start_day=1000)
+    rt1000 = realtime_signals(features, features['target'], vix_s**2, min_obs=min_obs, start_day=1000)
     table('realtime_start1000', rt1000)
     gaps = {}
     for setting, source in (('default', rt), ('start_day_1000', rt1000)):
@@ -169,11 +172,11 @@ def run_study(bars: str, vix: str, tbill: str, out: str,
         for m in (8, 11):
             a, b = source[f'vp_{m}'], full[f'vp_{m}']
             gaps[setting][str(m)] = dict(**fixed_model_gap(a, b), comparable_count=int((a.iloc[-500:].notna() & b.iloc[-500:].notna()).sum()))
-    causality = realtime_causality(features, features['target'], vix_s**2, (8, 11, 30), seed)
+    causality = realtime_causality(features, features['target'], vix_s**2, (8, 11, 30), seed, min_obs=min_obs)
     summary('realtime_diagnostics', dict(causality={str(k): v for k, v in causality.items()},
             check_date_count=len(features), seed=seed, causality_tolerance=1e-12,
             gaps=gaps, gap_threshold=.1, gap_window=500,
-            settings=dict(min_obs=756, lag=22, start_day=1, additional_start_day=1000)))
+            settings=dict(min_obs=min_obs, lag=22, start_day=1, additional_start_day=1000)))
     finish('diagnostics', s)
     s = stage('figures')
     script = Path(__file__).resolve().parents[2]/'figures'/'study_figures.py'
@@ -189,8 +192,10 @@ def run_study(bars: str, vix: str, tbill: str, out: str,
                     versions=dict(python=platform.python_version(), numpy=np.__version__, pandas=pd.__version__),
                     registry_ids=list(range(1, 32)), selected_ids=list(models),
                     uncertainty_ids=list(first_stage), schemas=schemas,
-                    signal_controls=dict(models=[8, 11, 30], min_obs=756, lag=22, start_day=1,
-                                         z_window=756, z_min=252, additional_start_day=1000),
+                    signal_controls=dict(models=[8, 11, 30], min_obs=min_obs, lag=22, start_day=1,
+                                         z_window=z_window, z_min=z_min, additional_start_day=1000),
+                    tbill='supplied' if tbill is not None else 'not supplied: zero rate, so return regressions use raw returns',
+                    inputs=dict(bars=str(bars), vix=str(vix), tbill=None if tbill is None else str(tbill)),
                     units=dict(returns='percent', vix='annualized percent', vix2='annualized percent squared',
                                cv='monthly percent squared', vp='monthly percent squared'),
                     comparison_mode='published comparison' if sample == ('1990-01-02', '2010-10-01') else 'computed only',

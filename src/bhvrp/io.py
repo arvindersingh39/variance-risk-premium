@@ -10,8 +10,23 @@ import numpy as np
 import pandas as pd
 
 
+def _read(src):
+    """DataFrame, parquet (needs pyarrow) or CSV; column names are matched case-insensitively."""
+    if isinstance(src, pd.DataFrame):
+        frame = src.copy()
+    elif Path(src).suffix.lower() in ('.parquet', '.pq'):
+        frame = pd.read_parquet(src)
+    else:
+        frame = pd.read_csv(src, float_precision='round_trip')
+    lower = [str(c).strip().lower() for c in frame.columns]
+    if len(set(lower)) != len(lower):
+        raise ValueError('columns differ only by case')
+    frame.columns = lower
+    return frame
+
+
 def _source(src, columns):
-    frame = src.copy() if isinstance(src, pd.DataFrame) else pd.read_csv(src, float_precision='round_trip')
+    frame = _read(src)
     missing = [c for c in columns if c not in frame]
     if missing:
         raise ValueError('missing columns: ' + ', '.join(missing))
@@ -106,7 +121,11 @@ def load_vix(src: str | pd.DataFrame, trading_days: pd.DatetimeIndex) -> pd.Seri
     return _ancillary(src, trading_days, 'close', True)
 
 
-def load_tbill(src: str | pd.DataFrame, trading_days: pd.DatetimeIndex) -> pd.Series:
+def load_tbill(src: str | pd.DataFrame | None, trading_days: pd.DatetimeIndex) -> pd.Series:
+    """3-month T-bill, annualized percent. None: a zero rate (excess returns become raw returns)."""
+    if src is None:
+        _calendar(trading_days)
+        return pd.Series(0.0, index=trading_days, name='rate')
     return _ancillary(src, trading_days, 'rate', False)
 
 
