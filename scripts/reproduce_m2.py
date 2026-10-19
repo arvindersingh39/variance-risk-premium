@@ -1,171 +1,422 @@
-"""Reproduce numerical evidence using the existing bhvrp package, without modifying it.
-
-Implement only this entry point and the independent evidence helpers below. Import
-actual existing APIs after inspecting their signatures; do not create replacements
-for registry, daily measures, aggregate, forecast, estimator or HAR code. The five
-outputs are m2_registry.csv, m2_estimators.json, m2_har.json,
-m2_forecasts.json, and m2_aggregates.csv. There is no timing benchmark.
-"""
+"""Independent, unrounded numerical evidence for the existing bhvrp APIs."""
 from __future__ import annotations
 
+import argparse
+import csv
+import json
+from pathlib import Path
+
 import numpy as np
+import pandas as pd
+from bhvrp import synth, measures
+from bhvrp.zoo.features import (build_features, horizon_aggregates,
+                                neg_return_aggregate, target_rv22)
+from bhvrp.zoo.registry import MODELS, design_matrix
+from bhvrp.zoo.ols import ols, nw_cov, white_cov
+from bhvrp.zoo.fit import fit_model, forecast
+from bhvrp.zoo.har_sim import simulate_har, har_regress
+
+
+def _reference_inputs(X, resid):
+    X = np.asarray(X, dtype=np.float64)
+    resid = np.asarray(resid, dtype=np.float64)
+    if (X.ndim != 2 or X.shape[1] < 1 or X.shape[0] <= X.shape[1]
+            or resid.shape != (X.shape[0],)):
+        raise ValueError('require X[n,k], residual[n], n > k >= 1')
+    if not np.isfinite(X).all() or not np.isfinite(resid).all():
+        raise ValueError('design and residuals must be finite')
+    if np.linalg.lstsq(X, resid, rcond=None)[2] != X.shape[1]:
+        raise ValueError('design must have full column rank')
+    return X, resid, np.linalg.solve(X.T @ X, np.eye(X.shape[1]))
 
 
 def loop_nw(X: np.ndarray, resid: np.ndarray, lags: int = 44) -> np.ndarray:
-    """Return uncorrected Bartlett HAC coefficient covariance, shape (k,k).
-
-    X is a finite float64 full-column-rank design (n,k), including its constant;
-    resid is finite (n,), n>k. Reject incompatible shapes, rank deficiency and
-    lags outside the integer interval [0,n-1] with ValueError. Do not refit OLS.
-    Form A=(X.T@X)^(-1) by a solve against identity. Initialize S to zero.
-    In increasing t order add e[t]^2 outer(X[t],X[t]); then in increasing lag
-    order 1..lags and t order lag..n-1 add (1-lag/(lags+1))*e[t]*e[t-lag]
-    times the two transposed cross outer products. Return A@S@A. Use explicit
-    time/lag loops, no package HAC routines or vectorized lag cross-products.
-    No division by n, no n/(n-k) correction, no rounding. For lags=0 this is HC0.
-    Units are squared coefficient units; square-root the diagonal for SEs.
-    """
-    raise NotImplementedError
+    """Explicit unnormalized Bartlett sandwich, without small-sample correction."""
+    X, resid, A = _reference_inputs(X, resid)
+    if (isinstance(lags, (bool, np.bool_)) or not isinstance(lags, (int, np.integer))
+            or not 0 <= lags < len(resid)):
+        raise ValueError('lags must be an integer in [0,n-1]')
+    S = np.zeros((X.shape[1], X.shape[1]), dtype=np.float64)
+    for t in range(len(resid)):
+        S += resid[t] ** 2 * np.outer(X[t], X[t])
+    for lag in range(1, lags + 1):
+        for t in range(lag, len(resid)):
+            S += ((1.0 - lag / (lags + 1.0)) * resid[t] * resid[t-lag]
+                  * (np.outer(X[t], X[t-lag]) + np.outer(X[t-lag], X[t])))
+    return A @ S @ A
 
 
 def loop_hc0(X: np.ndarray, resid: np.ndarray) -> np.ndarray:
-    """Return White HC0 coefficient covariance, float64 shape (k,k).
+    """Independent explicit White HC0 reference."""
+    X, resid, A = _reference_inputs(X, resid)
+    S = np.zeros((X.shape[1], X.shape[1]), dtype=np.float64)
+    for t in range(len(resid)):
+        S += resid[t] ** 2 * np.outer(X[t], X[t])
+    return A @ S @ A
 
-    Validate as loop_nw, form A by a linear solve, and independently sum
-    e[t]^2 outer(X[t],X[t]) in increasing t with an explicit loop. Return
-    A@S@A without a sample-size or degrees-of-freedom factor. Do not delegate
-    to a package estimator or to loop_nw: this is a second explicit reference.
-    """
-    raise NotImplementedError
+
+def _spec(model_id):
+    if isinstance(model_id, (bool, np.bool_)) or not isinstance(model_id, (int, np.integer)):
+        raise ValueError('model_id must be an integer 1..31')
+    if not 1 <= model_id <= 31:
+        raise ValueError('model_id must be in 1..31 (registry insertion order)')
+    return list(MODELS.values())[model_id - 1]
+
+
+def _magnitude(daily):
+    returns = daily['ret'].to_numpy(dtype=np.float64)
+    if not np.isfinite(returns).all():
+        raise ValueError('return probes require finite untouched returns')
+    total = np.float64(0)
+    for value in returns:
+        total += abs(value)
+    M = 2.0 * (1.0 + total)
+    if not np.isfinite(M):
+        raise ValueError('return replacement magnitude overflowed')
+    return M
+
+
+def _probe_values(spec, daily, t):
+    features = build_features(daily).iloc[[t]]
+    if spec.form == 'fixed':
+        values = features.loc[:, list(spec.regressors)].to_numpy(dtype=np.float64)
+    else:
+        values = design_matrix(spec, features)
+    if not np.isfinite(values).all():
+        raise ValueError(f'{spec.name}: nonfinite regressor at probe origin {t}')
+    return values
 
 
 def regressor_offset(model_id: int, data: object, t_idx: int) -> int:
-    """Return largest empirically detected input-day offset for this model.
-
-    data is the existing package feature-input container built from the seeded
-    market, with its daily RV,C,J,r,VIX inputs (or the package's equivalent).
-    t_idx is a positional trading-day index with the entire [-60,+30] window
-    in bounds and complete trailing features. Reject invalid IDs/indices.
-    Read registry features and rebuild via existing feature/aggregate APIs.
-    Include inputs of fixed models 29--31, even with an empty registry list.
-    Independently perturb every consumed channel at t_idx+k for every integer
-    k in [-60,30], always starting from an untouched deep copy. Use both 1.25x
-    and 1.75x for positive values; if a nonnegative channel is zero use +1 and
-    +2.
-
-    Signed-return probes REPLACE the selected daily return r[t_idx+k], never
-    increment it. Compute M=2*(1+sum_i abs(r[i])) in percent from the untouched
-    full daily return series, using a float64 sum in increasing index order.
-    Probe replacements -M and +M on separate copies. Inspect and document the
-    package negative-return convention. If it takes the negative part of a
-    trailing sum (or positive multiple/mean of that sum), for every affected
-    window W containing the probed day p, |sum_{i in W,i!=p} r[i]| < M.
-    Thus the two replacements force opposite signs of the window aggregate,
-    including for h=1,5,22. If it aggregates daily negative parts instead,
-    they force opposite signs of the daily return itself. Use the package's
-    convention for rebuilding; never substitute a different clipping order.
-    This rule avoids missed dependence from probes that stay on the zero
-    branch, even when all original returns or window sums are positive.
-    Reject nonfinite returns, overflow/nonfinite M or nonfinite rebuilt
-    features with a descriptive structural error, not no-dependence output.
-    Record the replacement rule, magnitude and actual convention in main's
-    CSV metadata. The bound covers ordinary unweighted sums/means used for
-    horizon returns; if inspection reveals another convention, explicitly
-    derive threshold-crossing replacements from that documented convention
-    rather than silently applying fixed additive probes.
-
-    If raw inputs are required, perturb the appropriate day's primitives to
-    realize these daily-return replacements and rerun measures. Do not
-    recompute synthetic paths recursively after the perturbed day.
-    Compare finite regressor values at t_idx with exact float inequality;
-    report nonfinite baselines as structural errors, not as no dependence.
-    Return the largest changed k over all features/channels/perturbations;
-    return 0 for constants or no detected dependence. Never clamp positive
-    offsets to zero. Caller maximizes over 20 origins and records the window
-    limitation; this procedure does not prove absence of longer-range leaks.
-    """
-    raise NotImplementedError
+    """Probe all consumed daily channels on independent, untouched copies."""
+    spec = _spec(model_id)
+    if not isinstance(data, pd.DataFrame):
+        raise ValueError('data must be daily DataFrame with RV,C,J,ret,VIX')
+    if (isinstance(t_idx, (bool, np.bool_)) or not isinstance(t_idx, (int, np.integer))
+            or t_idx < 60 or t_idx + 30 >= len(data)):
+        raise ValueError('origin must have the full [-60,30] probe window')
+    baseline = _probe_values(spec, data, t_idx)
+    M = _magnitude(data)
+    channels = set()
+    for name in spec.regressors:
+        if name == 'vix2':
+            channels.add('VIX')
+        elif name.startswith('rv'):
+            channels.add('RV')
+        elif name.startswith('c'):
+            channels.add('C')
+        elif name.startswith('j'):
+            channels.add('J')
+        elif name.startswith('r'):
+            channels.add('ret')
+        else:
+            raise ValueError(f'unknown regressor channel: {name}')
+    changed = []
+    for k in range(-60, 31):
+        for channel in sorted(channels):
+            col = data.columns.get_loc(channel)
+            value = float(data.iloc[t_idx+k, col])
+            if not np.isfinite(value) or (channel != 'ret' and value < 0):
+                raise ValueError(f'invalid probe input {channel} at {t_idx+k}')
+            replacements = (-M, M) if channel == 'ret' else (
+                (1.25 * value, 1.75 * value) if value > 0 else (1.0, 2.0))
+            for replacement in replacements:
+                copy = data.copy(deep=True)
+                copy.iloc[t_idx+k, col] = replacement
+                if np.any(_probe_values(spec, copy, t_idx) != baseline):
+                    changed.append(k)
+    return max(changed) if changed else 0
 
 
 def hand_fixture() -> tuple[dict[str, np.ndarray], dict[tuple[str, int], float]]:
-    """Return literal 22-day daily inputs and independent final-day hand values.
+    """Literal 22-day fixture: aggregates are (22/h) times trailing sums."""
+    fixture = {
+        'C': np.array([1.,1.,1.,1.,1.,1.,1.,1.,1.,1.,1.,1.,1.,1.,1.,1.,1.,1.,1.,1.,1.,1.]),
+        'J': np.array([0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,1.]),
+        'RV': np.array([1.,1.,1.,1.,1.,1.,1.,1.,1.,1.,1.,1.,1.,1.,1.,1.,1.,1.,1.,1.,1.,2.]),
+        'r': np.array([0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.])}
+    hand = {('C', 1): 22., ('C', 5): 22., ('C', 22): 22.,
+            ('J', 1): 22., ('J', 5): 4.4, ('J', 22): 1.,
+            ('r_minus', 1): 0., ('r_minus', 5): 0., ('r_minus', 22): 0.}
+    return fixture, hand
 
-    Return arrays under keys RV,C,J,r; all have shape (22,) in daily percent
-    squared (RV,C,J) or percent (r). Use literal lists: C is twenty-two 1s,
-    J is twenty-one 0s followed by 1, RV is twenty-one 1s followed by 2,
-    and r is twenty-two 0s. Thus daily C+J=RV identically. Do not synthesize
-    this fixture from a random generator or package computed values.
 
-    Inspect the existing aggregate definition before implementing this stub.
-    Select the literal hand table for its documented normalization, never
-    by comparing observed results. For raw trailing sums the C(1,5,22)
-    literals are (1.,5.,22.) and J literals are (1.,1.,1.). For trailing
-    averages the corresponding literals are (1.,1.,1.) and
-    (1.,0.2,0.045454545454545456). For monthly-scaled trailing sums (22/h)
-    they are (22.,22.,22.) and (22.,4.4,1.). These are alternatives, not
-    permission to change package conventions. Record which documented rule
-    was used in the CSV. Negative-return quantities are all literal 0.,
-    regardless of whether the documented rule uses sum-then-negative-part
-    or negative-parts-then-sum. Keys of the returned hand dictionary are
-    ('C',h), ('J',h), ('r_minus',h) for h in (1,5,22).
-    No calls to aggregate code may produce hand values. If the documented
-    convention differs from these tables, derive its nine literal entries
-    from these fixed arrays and document the arithmetic in the implementation.
-    Complete 22-day history avoids any short-window convention dependency.
-    """
-    raise NotImplementedError
+def _json(path, value):
+    nonfinite = []
+    def clean(obj, location='root'):
+        if isinstance(obj, dict):
+            return {key: clean(val, location + '.' + key) for key, val in obj.items()}
+        if isinstance(obj, (list, tuple, np.ndarray)):
+            return [clean(val, f'{location}[{i}]') for i, val in enumerate(obj)]
+        if isinstance(obj, (float, np.floating)):
+            if not np.isfinite(obj):
+                nonfinite.append(location)
+                return None
+            return float(obj)
+        if isinstance(obj, np.integer):
+            return int(obj)
+        return obj
+    result = clean(value)
+    result['nonfinite_values'] = {'count': len(nonfinite), 'paths': nonfinite,
+                                 'reason': 'nonfinite numerical result' if nonfinite else None}
+    path.write_text(json.dumps(result, indent=2, allow_nan=False) + '\n')
+
+
+def _csv(path, rows):
+    with path.open('w', newline='') as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def _maxdiff(a, b):
+    return float(np.max(np.abs(np.asarray(a) - np.asarray(b))))
+
+
+def _market(seed):
+    # The installed M1 exposes primitives, not make_market. Do not invent a
+    # replacement synthetic law: fail explicitly when that required API is absent.
+    if not hasattr(synth, 'make_market'):
+        raise RuntimeError('M6 requires bhvrp.synth.make_market(5000, seed), but installed '
+                           'M1 only supplies make_intraday_days. A market API (including '
+                           'its VIX convention) is required; no proxy VIX is fabricated.')
+    market = synth.make_market(5000, seed)
+    if isinstance(market, pd.DataFrame) and all(
+            col in market for col in ('RV', 'C', 'J', 'ret', 'VIX')):
+        return market
+    raise RuntimeError('make_market must expose daily RV,C,J,ret,VIX; adapt its documented '
+                       'raw-data interface with measures before running this entry point')
+
+
+def _bounds(mask):
+    indices = np.flatnonzero(mask)
+    return {'nobs': len(indices), 'origin_first': int(indices[0]),
+            'origin_last': int(indices[-1]), 'target_first_day': int(indices[0]+1),
+            'target_last_day': int(indices[-1]+22)}
+
+
+def _estimator_evidence(out):
+    rng = np.random.default_rng(0)
+    Z = rng.standard_normal((5000, 4))
+    u = rng.standard_normal(5000)
+    X = np.column_stack((np.ones(5000), Z))
+    generating = np.array([1., .5, -.25, .2, .1])
+    y = X @ generating + (.5 + .25 * np.abs(Z[:, 0])) * u
+    beta, resid = ols(X, y)
+    nw, hc = nw_cov(X, resid, lags=44), white_cov(X, resid)
+    nw_ref, hc_ref = loop_nw(X, resid), loop_hc0(X, resid)
+    values = {
+        'n': 5000, 'seed': 0, 'generating_coefficients': generating,
+        'lags': 44, 'Bartlett': '1-lag/45, lag=1,...,44',
+        'convention': 'raw sums; no division by n; no small-sample correction',
+        'ols_coefficient_max_abs_diff': _maxdiff(beta, np.linalg.lstsq(X, y, rcond=None)[0]),
+        'nw_standard_error_max_abs_diff': _maxdiff(np.sqrt(np.diag(nw)), np.sqrt(np.diag(nw_ref))),
+        'hc0_standard_error_max_abs_diff': _maxdiff(np.sqrt(np.diag(hc)), np.sqrt(np.diag(hc_ref))),
+        'nw_covariance_max_abs_diff': _maxdiff(nw, nw_ref),
+        'hc0_covariance_max_abs_diff': _maxdiff(hc, hc_ref),
+        'tolerances': {'ols_coefficient_max_abs_diff': 1e-10,
+                       'nw_standard_error_max_abs_diff': 1e-10,
+                       'hc0_standard_error_max_abs_diff': 1e-10}}
+    _json(out / 'm2_estimators.json', values)
+    differences = [values[key] for key in values['tolerances']]
+    print(f'm2_estimators.json: max coefficient/SE discrepancy={max(differences)!r}, '
+          f'tolerance=1e-10, failures={sum(not np.isfinite(v) or v > 1e-10 for v in differences)}, '
+          f'nonfinite={sum(not np.isfinite(v) for v in differences)}')
+
+
+def _har_evidence(out, seed):
+    # Stable parameters documented in bhvrp.zoo.demo.run; no search/tuning.
+    coefs = dict(c=.2, bd=.15, bw=.2, bm=.15)
+    # n = len(rv)-horizon-21 in har_regress. Reuse the initial portion
+    # for precisely 5000 one-day rows, without a second random draw.
+    rv = simulate_har(1_000_000 + 22 + 21, coefs, seed)
+    estimated = har_regress(rv[:5000 + 1 + 21], 1)
+    projection = har_regress(rv, 22)
+    generating = np.array([coefs[k] for k in ('c', 'bd', 'bw', 'bm')])
+    aligned = generating.copy()
+    aligned[0] += .09
+    differences = np.abs(estimated - aligned)
+    # This installed package provides only an empirical population_projection,
+    # not a generating-to-horizon coefficient map. It is not legitimate to
+    # multiply by 22 or invert the empirical projection to invent that map.
+    unavailable = ('bhvrp.zoo.har_sim defines no map from one-day HAR parameters '
+                   'to 22-day projection coefficients or inverse. Its '
+                   'population_projection is itself an empirical million-day '
+                   'regression, not a parameter transformation. No unlike-space '
+                   'comparison is made.')
+    evidence = {
+        'seed': seed, 'generator': 'bhvrp.zoo.har_sim.simulate_har',
+        'generator_parameters': coefs, 'burn_in_generated_days': 500,
+        'initial_lags': 22, 'innovations': '0.01 + 0.02*Gamma(shape=4, scale=1)',
+        'innovation_mean': .09, 'units': 'daily percent squared',
+        'regressors': ['constant', 'RV_t', 'mean(RV[t-4:t+1])', 'mean(RV[t-21:t+1])'],
+        'generating_names': ['c', 'bd', 'bw', 'bm'],
+        'generating_coefficients': generating,
+        'estimated_1day_coefficients': estimated,
+        'population_22day_sum_coefficients': projection,
+        'nobs_1day': 5000, 'nobs_population': 1_000_000,
+        'retained_simulation_days': len(rv),
+        'one_day_mapping': 'b_1=(c+E[innovation],bd,bw,bm); E[innovation]=0.01+0.02*4=0.09',
+        'one_day_mapping_direction': 'generating parameters -> one-day regression coefficients',
+        'one_day_aligned_generating': aligned, 'one_day_aligned_estimated': estimated,
+        'one_day_abs_differences': differences,
+        'one_day_max_abs_diff': float(np.max(differences)),
+        'population_aligned_coefficients': None,
+        'population_abs_differences': None, 'population_max_abs_diff': None,
+        'population_mapping_status': 'unavailable', 'population_mapping_reason': unavailable,
+        'tolerance': .05}
+    _json(out / 'm2_har.json', evidence)
+    print(f'm2_har.json: one-day max discrepancy={np.max(differences)!r}, tolerance=0.05, '
+          f'failures={np.count_nonzero(~np.isfinite(differences) | (differences > .05))}, '
+          f'nonfinite={np.count_nonzero(~np.isfinite(differences))}; '
+          '22-day alignment unavailable (no package map)')
+
+
+def _forecast_evidence(out, daily, features, seed):
+    t = np.arange(len(daily))
+    complete = np.isfinite(features.to_numpy()).all(axis=1)
+    train = (t + 22 < 3000) & complete
+    test = (t >= 3000) & (t + 22 < 5000) & complete
+    if not train.any() or not test.any():
+        raise ValueError('no complete common training/test origins')
+    targets = features['target'].to_numpy()[train]
+    positives = targets[targets > 0]
+    if not len(positives):
+        raise ValueError('no positive training target for required level floor')
+    floor = float(np.min(positives))
+    selected = features.iloc[np.flatnonzero(test)]
+    predictions, fits, level_counts = {}, {}, {}
+    for name, spec in MODELS.items():
+        fit = None if spec.form == 'fixed' else fit_model(spec, features, train, lognormal_var='sample')
+        if spec.form == 'level':
+            # forecast() rejects nonpositive levels rather than exposing a floor.
+            # Its exposed design and fitted beta provide the exact pre-floor value.
+            pred = design_matrix(spec, selected) @ fit.beta
+            level_counts[name] = int(np.count_nonzero(pred <= 0))
+            pred[pred <= 0] = floor
+        else:
+            try:
+                pred = forecast(spec, fit, selected)
+            except FloatingPointError:
+                # The API refuses nonfinite/nonpositive log forecasts. Retain
+                # the exposed prediction arithmetic for explicit failure evidence.
+                # Fixed models have no exp transform; their structural errors
+                # should propagate rather than be replaced by invented values.
+                if spec.form != 'log':
+                    raise
+                with np.errstate(over='ignore', under='ignore', invalid='ignore'):
+                    pred = np.exp(design_matrix(spec, selected) @ fit.beta + fit.s2 / 2.0)
+        predictions[name] = pred
+        if fit is not None:
+            fits[name] = {'nobs': fit.nobs, 's2': fit.s2}
+    all_pred = np.column_stack(list(predictions.values()))
+    vix = daily['VIX'].to_numpy(dtype=np.float64)[test]
+    ref29 = vix ** 2 / 12.0
+    ref30 = horizon_aggregates(daily['RV'].to_numpy(dtype=np.float64), 22)[test]
+    ref31 = 0.5 * ref29 + 0.5 * ref30
+    fixed_diff = {f'model{number}_max_abs_diff': _maxdiff(predictions[f'm{number}'], ref)
+                  for number, ref in ((29, ref29), (30, ref30), (31, ref31))}
+    nonfinite = int(np.count_nonzero(~np.isfinite(all_pred)))
+    values = {
+        'seed': seed, 'n_days': 5000, 's2_mode': 'sample', 's2_sample_ddof': 1,
+        's2_definition': 'variance of log target on estimation rows, not residual variance',
+        'split_index': 3000, 'split_fraction': .6,
+        'estimation': _bounds(train), 'holdout': _bounds(test),
+        'origin_target_rule': 'train: t+22<3000; test: t>=3000 and t+22<5000; complete common features',
+        'positive_input_violations': {
+            channel: {'nonpositive': int(np.count_nonzero(daily[channel].to_numpy() <= 0)),
+                      'nonfinite': int(np.count_nonzero(~np.isfinite(daily[channel].to_numpy())))}
+            for channel in ('VIX', 'RV')},
+        'n_level_predictions_le_zero_before_floor': sum(level_counts.values()),
+        'level_nonpositive_counts_by_model': level_counts, 'floor': floor,
+        'floor_rule': 'only estimated level forecasts <=0 replaced by min positive training target',
+        'fixed_models_floored': False, 'log_models_floored': False,
+        'fits': fits, 'nonfinite_forecast_count': nonfinite,
+        'nonpositive_forecast_count_after_floor': int(np.count_nonzero(all_pred <= 0)),
+        'min_forecast_all_31': float(np.min(all_pred)),
+        **fixed_diff, 'benchmark_tolerance': 0.0,
+        'model31_reference_order': '0.5*model29 + 0.5*model30'}
+    _json(out / 'm2_forecasts.json', values)
+    failures = sum(not np.isfinite(v) or v != 0 for v in fixed_diff.values())
+    failures += int(nonfinite > 0 or not np.isfinite(np.min(all_pred)) or np.min(all_pred) <= 0)
+    print(f'm2_forecasts.json: minimum={np.min(all_pred)!r}, '
+          f'fixed max discrepancy={max(fixed_diff.values())!r}, tolerance=0, '
+          f'failures={failures}, nonfinite={nonfinite}')
+
+
+def _aggregate_evidence(out, daily):
+    fixture, hand = hand_fixture()
+    normalization = '(22/h)*complete trailing sum; returns aggregated before negative part'
+    rows = []
+    for (quantity, h), value in hand.items():
+        computed = float((neg_return_aggregate(fixture['r'], h) if quantity == 'r_minus'
+                          else horizon_aggregates(fixture[quantity], h))[-1])
+        rows.append(dict(quantity=quantity, h=h, computed=computed, hand=value,
+                         abs_diff=abs(computed-value), tolerance=1e-12,
+                         normalization=normalization))
+    fixture_diff = max(row['abs_diff'] for row in rows)
+    decomposition = float(np.max(np.abs((daily['C'] + daily['J'] - daily['RV']).to_numpy())))
+    for label, value in [('fixture_max_abs_diff', fixture_diff),
+                         ('seeded_C_plus_J_minus_RV_max_abs_diff', decomposition)]:
+        rows.append(dict(quantity=label, h='', computed=value, hand='', abs_diff=value,
+                         tolerance=1e-12, normalization=normalization))
+    _csv(out / 'm2_aggregates.csv', rows)
+    differences = [row['abs_diff'] for row in rows]
+    print(f'm2_aggregates.csv: fixture max={fixture_diff!r}, decomposition max={decomposition!r}, '
+          f'tolerance=1e-12, failures={sum(not np.isfinite(v) or v > 1e-12 for v in differences)}, '
+          f'nonfinite={sum(not np.isfinite(v) for v in differences)}')
 
 
 def main(out_dir: str = 'results/m2', seed: int = 0) -> None:
-    """Write five evidence files and print exactly one summary line per file.
+    """Write independent evidence; structural missing package APIs raise explicitly."""
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    daily = _market(seed)
+    if len(daily) != 5000:
+        raise ValueError('make_market must return exactly 5000 daily rows')
+    features = build_features(daily)
+    rv = daily['RV'].to_numpy(dtype=np.float64)
+    target = target_rv22(rv)
+    direct = np.empty(len(rv) - 22, dtype=np.float64)
+    for t in range(len(direct)):
+        total = np.float64(0)
+        for j in range(1, 23):
+            total += rv[t+j]
+        direct[t] = total
+    identity = _maxdiff(target[:-22], direct)
+    origins = np.linspace(60, 4969, 20, dtype=int)
+    M = _magnitude(daily)
+    rows = []
+    for model_id, spec in enumerate(MODELS.values(), start=1):
+        offsets = [regressor_offset(model_id, daily, int(t)) for t in origins]
+        rows.append(dict(
+            id=model_id, name=spec.name, form='none' if spec.form == 'fixed' else spec.form,
+            regressors=';'.join(spec.regressors), max_regressor_offset=max(offsets),
+            offset_window_min=-60, offset_window_max=30,
+            sampled_origins=';'.join(map(str, origins)),
+            perturbation_rule='independent deep copies per channel/day/probe; positive x:1.25x,1.75x; '
+                              'zero:1,2; ret: REPLACE by -M,+M; M=2*(1+sequential sum(abs(ret)))',
+            return_probe_magnitude=M,
+            negative_return_convention='min((22/h)*trailing_sum(ret,h),0): aggregate then clip',
+            finite_window_caveat='empirical [-60,30] test is not proof of absence of longer-range leaks',
+            id_convention='1..14 level;15..28 log (paper numbers 1..14);29..31 fixed',
+            rv22_identity_max_abs_diff=identity, rv22_identity_tolerance=1e-12,
+            offset_tolerance=0, seed=seed))
+    _csv(out / 'm2_registry.csv', rows)
+    violations = sum(row['max_regressor_offset'] > 0 for row in rows)
+    print(f'm2_registry.csv: rows=31, max offset={max(row["max_regressor_offset"] for row in rows)}, '
+          f'RV22 identity max={identity!r}, tolerance=1e-12, '
+          f'failures={violations + int(not np.isfinite(identity) or identity > 1e-12)}, '
+          f'nonfinite={int(not np.isfinite(identity))}')
+    _estimator_evidence(out)
+    _har_evidence(out, seed)
+    _forecast_evidence(out, daily, features, seed)
+    _aggregate_evidence(out, daily)
 
-    Returns None. Execute the MathSpec procedure using existing bhvrp code.
-    Generate one 5000-day market with the supplied seed; never regenerate it
-    for AC1/AC4/AC5. AC2 alone has fixed seed 0 with normal draws in specified
-    order. HAR uses supplied seed via existing simulator; record all options.
-    Train only on fully observed targets before index 3000, forecast on the
-    common complete-feature holdout with complete future targets. Record
-    sample bounds so the meaning of the 60 percent split is unambiguous.
 
-    Registry CSV: exactly 31 rows with id, form in {level,log,none}, regressors,
-    max_regressor_offset, offset_window_min, offset_window_max, sampled_origins,
-    perturbation_rule, return_probe_magnitude, negative_return_convention,
-    rv22_identity_max_abs_diff, rv22_identity_tolerance. Record signed-return
-    replacements +/-M (not increments), as defined by regressor_offset.
-    Summary fields may be repeated columns, not an extra model row. Direct
-    target reference uses a fresh accumulator and inner j=1..22 loop at each
-    origin. Never use another rolling or cumulative-sum implementation for it.
-
-    Estimators JSON: coefficient max difference vs lstsq, NW and HC0 SE max
-    differences vs the loop helpers, named tolerances and explicit conventions.
-    Package covariance and reference must use the same fitted residuals.
-
-    HAR JSON: generating coefficients; one-day estimate on exactly 5000 valid
-    rows; population projection on exactly 1000000 valid rows; names, raw
-    coefficients, mapped comparable vectors, componentwise absolute errors
-    and maxima, mapping equation and direction, tolerance .05, seeds,
-    burn-in and generator options. Reuse package's HAR mapping, not a factor
-    of 22 heuristic. Never pretend a noninvertible map has an inverse. Report
-    raw coefficients even if a comparison cannot be formed; include a reason.
-
-    Forecast JSON includes s2_mode='sample', sample-variance ddof, split index,
-    actual origin/target ranges, training/test counts, positive-input checks,
-    n_level_predictions_le_zero_before_floor, floor, min_forecast_all_31,
-    model29_max_abs_diff, model30_max_abs_diff, model31_max_abs_diff and exact
-    zero tolerances. Use existing package expression order for references:
-    in particular its two-half-products vs half-of-sum convention for model31.
-    No clipping for models29--31, no preemptive floor for positive log outputs.
-
-    Aggregates CSV columns quantity,h,computed,hand,abs_diff,tolerance,
-    normalization. Nine fixture rows at final day; then fixture_max_abs_diff
-    and seeded_C_plus_J_minus_RV_max_abs_diff summary rows (empty h/hand).
-    Compute decomposition over every seeded day, not only regression rows.
-
-    Always store observed failures beside thresholds; no assertion-based
-    early exits, success-conditioned reporting, threshold rounding, or
-    nan-reductions that hide invalid results. Encode nonfinite JSON entries
-    as null plus a reason/count, not NaN. Create output directory as needed.
-    Provide a normal CLI guard invoking main with optional --out-dir/--seed
-    when this stub is implemented. Do not create test/check/reference files.
-    """
-    raise NotImplementedError
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--out-dir', default='results/m2')
+    parser.add_argument('--seed', type=int, default=0)
+    args = parser.parse_args()
+    main(args.out_dir, args.seed)
