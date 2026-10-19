@@ -1,37 +1,206 @@
-"""End-to-end study orchestration using earlier public scientific APIs."""
+"""Composition of the existing measures, registry, selection and return APIs."""
 from __future__ import annotations
 
 
 def run_study(bars: str, vix: str, tbill: str, out: str,
               seed: int = 0) -> dict[str, str]:
-    """Run the full three-input study; return artifact-name -> absolute path.
-
-    Use io loaders/daily_frame, existing measures and horizon features, M3's
-    complete 31-model zoo, existing M4 OOS selection and robustness, existing
-    premia/descriptives, existing predictability Panels A/B, and realtime.py.
-    Resolve existing signatures rather than guessing or duplicating science.
-    Before expensive processing validate dependencies. Missing predictability
-    must fail naming the needed module.function, never silently skip it.
-
-    Save every returned table as ordered round-trip CSV with its explicit dtype
-    schema in metadata, every summary as JSON, all generated figures as Agg PNG,
-    and report.md. Include signal_table.csv, full/rt signals, realtime_diagnostics
-    .json, metadata.json, per-stage wall seconds, seed, software versions, sample,
-    model registry IDs, all controls, units and artifact manifest. Pass input
-    VIX squared (not divided by 12) to signal functions. Use T-bill in existing
-    return regressions. Do not consult truth or infer input-generation settings.
-
-    Primary rt uses 756 usable rows and default start. For gap outputs compute
-    additional real-time fits with start_day=1000 and report fixed_model_gap on
-    the final 500 calendar days for models 8/11 against the same full-sample
-    model. Record both G/S and threshold .1, not just a Boolean. Run exhaustive
-    realtime_causality for default models, saving maxima, date counts, seed and
-    tolerance 1e-12; do not subsample for timing. Undefined diagnostics stay null.
-
-    render_report handles exact sample comparison. Do not fabricate unavailable
-    Appendix B numbers or report an exact-sample run as successfully replicated
-    without its source resource. Return only successfully written artifact paths;
-    propagate named dependency/source errors. Timings do not imply deterministic
-    wall-clock values; numeric outputs are deterministic for inputs and seed.
-    """
-    raise NotImplementedError
+    import importlib
+    import importlib.util
+    from pathlib import Path
+    from time import perf_counter
+    import platform
+    import numpy as np
+    import pandas as pd
+    from . import io
+    # Resolve required public scientific entry points before reading large inputs.
+    required = {
+        'bhvrp.measures': ['separate_jumps'],
+        'bhvrp.zoo.features': ['build_features'],
+        'bhvrp.zoo.fit': ['forecast_all', 'fit_model'],
+        'bhvrp.selection': ['run_split'],
+        'bhvrp.regress': ['run_panels', 'decompose'],
+        'bhvrp.returns': ['build_lhs'],
+        'bhvrp.premia': ['build_vp_cv', 'make_first_stage_fit'],
+        'bhvrp.descriptives': ['descriptives'],
+        'bhvrp.robustness': ['parameter_uncertainty'],
+    }
+    dependencies = {}
+    for module, names in required.items():
+        try:
+            mod = importlib.import_module(module)
+        except ImportError as exc:
+            raise RuntimeError(f'missing dependency {module}.{names[0]}') from exc
+        for name in names:
+            if not callable(getattr(mod, name, None)):
+                raise RuntimeError(f'missing dependency {module}.{name}')
+            dependencies[name] = getattr(mod, name)
+    from .zoo.registry import MODELS, design_matrix
+    from .zoo.ols import nw_cov
+    from .realtime import (realtime_signals, full_sample_signals, signal_table,
+                           realtime_causality, fixed_model_gap)
+    from .report import render_report
+    root = Path(out).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    artifacts, tables, summaries, schemas, timings = {}, {}, {}, {}, {}
+    all_start = perf_counter()
+    def stage(name):
+        print(name, flush=True)
+        return perf_counter()
+    def finish(name, start):
+        timings[name] = perf_counter()-start
+    def table(name, frame):
+        path = str(root/(name+'.csv'))
+        io.write_table(frame, path)
+        artifacts[name] = path
+        tables[name] = frame
+        f = frame
+        if not (isinstance(f.index, pd.RangeIndex) and f.index.equals(pd.RangeIndex(len(f))) and f.index.name is None):
+            f = f.copy()
+            f.index.name = f.index.name or ('date' if isinstance(f.index, pd.DatetimeIndex) else 'index')
+            f = f.reset_index()
+        schemas[name] = {str(c): ('string' if f[c].dtype == object else str(f[c].dtype)) for c in f}
+        if frame.attrs:
+            summaries[name] = frame.attrs.copy()
+    def summary(name, obj):
+        path = str(root/(name+'.json'))
+        io.write_json(obj, path)
+        artifacts[name] = path
+    s = stage('loaders')
+    bars5 = io.load_bars(bars)
+    daily = io.daily_frame(bars5)
+    if daily.empty:
+        raise ValueError('study requires session data')
+    vix_s = io.load_vix(vix, daily.index)
+    bill = io.load_tbill(tbill, daily.index)
+    sample = tuple(daily.index[[0, -1]].strftime('%Y-%m-%d'))
+    finish('loaders', s)
+    s = stage('daily_measures')
+    # Batch sessions of equal size: the M2 implementation itself never crosses
+    # a session boundary. Including first-open ensures 78 increments, not 77.
+    dates = bars5.index.tz_localize(None).normalize()
+    codes, unique = pd.factorize(dates, sort=False)
+    sizes = np.bincount(codes)
+    starts = np.r_[0, np.cumsum(sizes)[:-1]]
+    RV, C, J, TBPV, Z = [np.empty(len(daily)) for _ in range(5)]
+    overnight = daily['ret_co'].fillna(0.).to_numpy()
+    op = bars5['open'].to_numpy()
+    cp = bars5['close'].to_numpy()
+    for size in np.unique(sizes):
+        rows = np.flatnonzero(sizes == size)
+        positions = starts[rows, None] + np.arange(size)
+        closes = cp[positions]
+        previous = np.column_stack([op[starts[rows]], closes[:, :-1]])
+        returns = 100*np.log(closes/previous)
+        measures = dependencies['separate_jumps'](returns, overnight[rows])
+        for dest, src in ((RV, measures.rv), (C, measures.c), (J, measures.j),
+                          (TBPV, measures.tbpv), (Z, measures.z)):
+            dest[rows] = src
+    daily['RV'], daily['C'], daily['J'] = RV, C, J
+    daily['TBPV'], daily['jump_z'] = TBPV, Z
+    daily['ret'], daily['VIX'], daily['tbill'] = daily['ret_cc'], vix_s, bill
+    table('daily_measures', daily)
+    features = dependencies['build_features'](daily)
+    features.attrs['original_daily_index'] = daily.index
+    table('features', features)
+    # DatetimeIndex provenance belongs in selection inputs, not JSON attrs.
+    summaries.pop('features', None)
+    finish('daily_measures', s)
+    s = stage('zoo_and_selection')
+    zoo_full = dependencies['forecast_all'](features, np.ones(len(features), dtype=bool))
+    table('zoo_full', zoo_full)
+    selections = {}
+    for fraction, eom, name in ((.75, False, 'selection_split75'), (.65, False, 'selection_split65'),
+                                (.85, False, 'selection_split85'), (.75, True, 'selection_split75_eom')):
+        selections[name] = dependencies['run_split'](features, fraction, eom)
+        table(name, selections[name])
+    winners = selections['selection_split75'].attrs['survivors']
+    models = tuple(sorted(set([8, 11, 30] + winners)))
+    finish('zoo_and_selection', s)
+    s = stage('premia_and_predictability')
+    full_selected = full_sample_signals(features, features['target'], vix_s**2, models)
+    cv_input = {m: full_selected[f'cv_{m}'] for m in models}
+    vp, cv = dependencies['build_vp_cv'](vix_s, cv_input)
+    table('descriptives', dependencies['descriptives'](vp, cv))
+    lhs = {H: dependencies['build_lhs'](daily['ret_cc'], bill, H, frequency='daily',
+                                       tbill_units='annualized_percent') for H in (1, 3, 12)}
+    for H, y in lhs.items():
+        table(f'return_target_{H}', y.to_frame())
+    table('predictability_panels', dependencies['run_panels'](lhs, vp, cv, vix_s**2/12, list(models)))
+    decomposition = []
+    for m in models:
+        for H in (1, 3, 12):
+            decomposition.append(dict(model=m, H=H, **dependencies['decompose'](lhs[H], vix_s**2/12, cv[m], H)))
+    table('decomposition', pd.DataFrame(decomposition))
+    # The existing M4 uncertainty API explicitly accepts linear level projections.
+    # Lognormal zoo fits cannot be misrepresented as linear FirstStageFits.
+    first_stage = {}
+    for m in models:
+        if m > 14 and m != 30:
+            continue
+        spec = MODELS['m30' if m == 30 else f'level_{m}']
+        if m == 30:
+            X = np.column_stack([np.ones(len(features)), features['rv22']])
+            beta, cov = np.array([0., 1.]), np.zeros((2, 2))
+        else:
+            fit = dependencies['fit_model'](spec, features, np.ones(len(features), dtype=bool))
+            X = design_matrix(spec, features)
+            mask = np.isfinite(X).all(axis=1) & features['target'].notna().to_numpy()
+            beta = fit.beta
+            residuals = features['target'].to_numpy()[mask] - X[mask] @ beta
+            cov = nw_cov(X[mask], residuals, 44)
+        design = pd.DataFrame(X, index=features.index, columns=['const'] + list(spec.regressors))
+        first_stage[m] = dependencies['make_first_stage_fit'](m, beta, cov, design)
+    table('parameter_uncertainty', dependencies['parameter_uncertainty'](first_stage, lhs, vix_s, seed=seed))
+    finish('premia_and_predictability', s)
+    s = stage('realtime')
+    full = full_sample_signals(features, features['target'], vix_s**2)
+    rt = realtime_signals(features, features['target'], vix_s**2)
+    signals = signal_table(full, rt, vix_s**2)
+    table('full_signals', full)
+    table('realtime_signals', rt)
+    table('signal_table', signals)
+    finish('realtime', s)
+    s = stage('diagnostics')
+    rt1000 = realtime_signals(features, features['target'], vix_s**2, start_day=1000)
+    table('realtime_start1000', rt1000)
+    gaps = {}
+    for setting, source in (('default', rt), ('start_day_1000', rt1000)):
+        gaps[setting] = {}
+        for m in (8, 11):
+            a, b = source[f'vp_{m}'], full[f'vp_{m}']
+            gaps[setting][str(m)] = dict(**fixed_model_gap(a, b), comparable_count=int((a.iloc[-500:].notna() & b.iloc[-500:].notna()).sum()))
+    causality = realtime_causality(features, features['target'], vix_s**2, (8, 11, 30), seed)
+    summary('realtime_diagnostics', dict(causality={str(k): v for k, v in causality.items()},
+            check_date_count=len(features), seed=seed, causality_tolerance=1e-12,
+            gaps=gaps, gap_threshold=.1, gap_window=500,
+            settings=dict(min_obs=756, lag=22, start_day=1, additional_start_day=1000)))
+    finish('diagnostics', s)
+    s = stage('figures')
+    script = Path(__file__).resolve().parents[2]/'figures'/'study_figures.py'
+    if not script.exists():
+        raise RuntimeError('missing dependency figures/study_figures.py.render_figures')
+    module_spec = importlib.util.spec_from_file_location('study_figures', script)
+    module = importlib.util.module_from_spec(module_spec)
+    module_spec.loader.exec_module(module)
+    artifacts.update(module.render_figures(signals, str(root)))
+    finish('figures', s)
+    summary('stage_summaries', summaries)
+    metadata = dict(seed=seed, sample=sample, timings=timings,
+                    versions=dict(python=platform.python_version(), numpy=np.__version__, pandas=pd.__version__),
+                    registry_ids=list(range(1, 32)), selected_ids=list(models),
+                    uncertainty_ids=list(first_stage), schemas=schemas,
+                    signal_controls=dict(models=[8, 11, 30], min_obs=756, lag=22, start_day=1,
+                                         z_window=756, z_min=252, additional_start_day=1000),
+                    units=dict(returns='percent', vix='annualized percent', vix2='annualized percent squared',
+                               cv='monthly percent squared', vp='monthly percent squared'),
+                    comparison_mode='published comparison' if sample == ('1990-01-02', '2010-10-01') else 'computed only',
+                    artifacts=artifacts.copy())
+    summary('metadata', metadata)
+    s = stage('report')
+    render_report(tables, sample, str(root/'report.md'))
+    artifacts['report'] = str(root/'report.md')
+    finish('report', s)
+    timings['total'] = perf_counter()-all_start
+    metadata['artifacts'] = artifacts.copy()
+    summary('metadata', metadata)
+    return artifacts

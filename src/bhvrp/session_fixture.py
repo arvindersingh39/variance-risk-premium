@@ -26,4 +26,25 @@ def session_fixture() -> dict[str, object]:
     HAND_VALUES plus those explicitly stated expectations; never compute the
     expected values by calling the loaders being exercised.
     """
-    raise NotImplementedError
+    import copy
+    import numpy as np
+    import pandas as pd
+    pieces = []
+    for day, expected in HAND_VALUES.items():
+        times = pd.date_range(day + ' 09:30', periods=expected['bins'] * 5, freq='min')
+        values = np.tile([100., 101., 102., 103., 100.], expected['bins'])
+        pieces.append(pd.DataFrame({'timestamp': times, 'open': values, 'high': values,
+                                    'low': values, 'close': values}))
+    bars = pd.concat(pieces, ignore_index=True)
+    utc = bars.copy()
+    utc['timestamp'] = pd.DatetimeIndex(bars['timestamp']).tz_localize('America/New_York').tz_convert('UTC')
+    dates = [d for d in HAND_VALUES if d != '2024-03-12'] + ['2024-03-10']
+    expected = copy.deepcopy(HAND_VALUES)
+    for i, row in enumerate(expected.values()):
+        row.update(high=103., low=100., ret_co=np.nan if i == 0 else 0.,
+                   ret_cc=np.nan if i == 0 else 0.)
+    return {'bars': bars, 'bars_utc': utc,
+            'vix': pd.DataFrame({'date': dates, 'close': 20.}),
+            'tbill': pd.DataFrame({'date': dates, 'rate': 2.}),
+            'expected': expected, 'missing_ancillary_date': '2024-03-12',
+            'dropped_ancillary_date': '2024-03-10'}
