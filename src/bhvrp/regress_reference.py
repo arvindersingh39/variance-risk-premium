@@ -1,17 +1,38 @@
-"""Independent executable estimator for owner comparisons, not a test harness."""
+"""Independent SVD/observation-pair implementation of Bartlett HAC."""
 from typing import Any
 import numpy as np
+from ._validation import integer, real_array
+
 
 def ols_nw_reference(y: np.ndarray, X: np.ndarray, lags: int) -> dict[str, Any]:
-    """Return the same keys/conventions as regress.ols_nw without calling it.
-
-    Implement SVD least-squares and bread via SVD. Independently form meat as
-    sum over all ordered observation pairs (i,j) with |i-j|<=lags of
-    (1-|i-j|/(lags+1))*u_i*u_j*outer(X_i,X_j), including each diagonal once.
-    Use explicit pair iteration, not production score-lag products. Apply the
-    same shape, rank, constant, finite-input and zero-SE policies independently.
-    No dependency on production covariance code. Output includes cov for
-    direct comparison; coefficients, SEs, t and adjusted R2 must agree to
-    absolute 1e-10 on well-conditioned owner comparison datasets.
-    """
-    raise NotImplementedError
+    y = real_array(y, 'y')
+    X = real_array(X, 'X')
+    L = integer(lags, 'lags', 0)
+    if y.ndim != 1 or X.ndim != 2 or X.shape[0] != len(y):
+        raise ValueError('expected y[n], X[n,k]')
+    n, k = X.shape
+    if k < 1 or n <= k or not np.all(X[:, 0] == 1):
+        raise ValueError('require n>k and constant first column')
+    U, s, Vh = np.linalg.svd(X, full_matrices=False)
+    if s[-1] <= 1e-12 * s[0]:
+        raise ValueError('rank deficient design')
+    coef = Vh.T @ ((U.T @ y) / s)
+    bread = (Vh.T / (s * s)) @ Vh
+    residual = y - X @ coef
+    meat = np.zeros((k, k), dtype=np.float64)
+    for i in range(n):
+        for j in range(max(0, i - L), min(n, i + L + 1)):
+            weight = 1.0 - abs(i - j) / (L + 1.0)
+            meat += weight * residual[i] * residual[j] * np.outer(X[i], X[j])
+    cov = bread @ meat @ bread
+    cov = (cov + cov.T) / 2
+    diagonal = np.diag(cov).copy()
+    if np.any(diagonal < -1e-12):
+        raise ValueError('negative HAC variance')
+    np.fill_diagonal(cov, np.maximum(diagonal, 0))
+    se = np.sqrt(np.diag(cov))
+    with np.errstate(divide='ignore', invalid='ignore'):
+        t = coef / se
+    total = np.sum((y - y.mean()) ** 2)
+    adj = np.nan if np.all(y == y[0]) else 1 - (residual @ residual / (n-k)) / (total / (n-1))
+    return dict(coef=coef, cov=cov, se=se, t=t, adj_r2=float(adj), n=n)

@@ -1,32 +1,51 @@
-"""Explicit calendar-month sampling and forward excess-return windows."""
+"""Calendar-month sampling and forward annualized excess returns (percent)."""
+import numpy as np
 import pandas as pd
+from ._m4_validation import series as validate_series, horizon
+
 
 def month_end(series: pd.Series) -> pd.Series:
-    """Return the last dated observation of each calendar month, relabeled month-end.
+    """Select the actual last row, including NaN; retain missing calendar months."""
+    s = validate_series(series)
+    if s.empty:
+        return s
+    periods = s.index.to_period('M')
+    keep = ~periods.duplicated(keep='last')
+    result = s.iloc[np.flatnonzero(keep)].copy()
+    result.index = periods[keep].to_timestamp('M')
+    grid = pd.period_range(periods[0], periods[-1], freq='M').to_timestamp('M')
+    return result.reindex(grid)
 
-    Reindex over every month from first to last, leaving absent months NaN.
-    Select the last row even if its value is NaN (not pandas last(skipna=True)).
-    Dates must be sorted unique timezone-naive; monthly labeled inputs are
-    idempotent. No filling and no use of a following month's information.
-    """
-    raise NotImplementedError
 
 def build_lhs(logret_m: pd.Series, tbill_m: pd.Series, H: int, *, frequency: str = 'monthly', tbill_units: str = 'monthly_percent') -> pd.Series:
-    """Return annualized-percent excess return averaged over months t+1..t+H.
-
-    H must be 1,3,12. Monthly logret_m is percent/month with at most one row
-    per month. frequency='daily' sums percent log returns within month; any
-    supplied NaN makes that month's return missing. A completely absent month
-    stays missing; daily exchange-calendar completeness is caller's duty.
-    tbill_units='monthly_percent' means an already aligned monthly log-return
-    proxy b_s in percent, at most one row per month, used without shifting.
-    tbill_units='annualized_percent' means bill quotes: take prior month's
-    last available trading-date row and divide by 12 to finance month s.
-    The quote option works with daily or monthly quotes; no forward filling.
-    Build a full calendar grid covering returns and bills, e_s=12*(r_s-b_s),
-    y[t]=mean(e[t+1:t+H+1]); retain t in the observed return-month span only
-    when every forward month is finite. Output index is calendar month-end,
-    name y_H{H}. H=1 uses the next month, never the current month. Unsupported
-    options, duplicate dates and infinite values raise ValueError.
-    """
-    raise NotImplementedError
+    """Average e[t+1]..e[t+H], e=12*(monthly return - monthly bill)."""
+    H = horizon(H)
+    if frequency not in ('daily', 'monthly') or tbill_units not in ('monthly_percent', 'annualized_percent'):
+        raise ValueError('unsupported return frequency or bill units')
+    r = validate_series(logret_m, 'logret')
+    b = validate_series(tbill_m, 'tbill')
+    rp = r.index.to_period('M')
+    bp = b.index.to_period('M')
+    if frequency == 'monthly' and not rp.is_unique:
+        raise ValueError('monthly returns must have at most one row per month')
+    if tbill_units == 'monthly_percent' and not bp.is_unique:
+        raise ValueError('monthly bills must have at most one row per month')
+    if r.empty:
+        return pd.Series([], index=pd.DatetimeIndex([]), dtype=float, name=f'y_H{H}')
+    if frequency == 'daily':
+        r = r.groupby(rp).agg(lambda a: a.sum(skipna=False))
+        r.index = r.index.to_timestamp('M')
+    else:
+        r.index = rp.to_timestamp('M')
+    b = month_end(b)
+    first = min(r.index.min(), b.index.min()) if not b.empty else r.index.min()
+    last = max(r.index.max(), b.index.max()) if not b.empty else r.index.max()
+    grid = pd.period_range(first, last, freq='M').to_timestamp('M')
+    b = b.reindex(grid)
+    if tbill_units == 'annualized_percent':
+        b = b.shift(1) / 12.0
+    e = 12.0 * (r.reindex(grid) - b)
+    forward = pd.concat([e.shift(-j) for j in range(1, H + 1)], axis=1)
+    out = forward.mean(axis=1).where(forward.notna().all(axis=1))
+    out = out.loc[(out.index >= r.index.min()) & (out.index <= r.index.max())].dropna()
+    return out.rename(f'y_H{H}')

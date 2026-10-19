@@ -1,18 +1,30 @@
-"""Run the M4 stage after an existing M3 handoff has been produced."""
+"""Run M4 after M3 has persisted its explicit trusted-local handoff."""
+import argparse
+import logging
+import pickle
+from collections.abc import Mapping
+from bhvrp.m4 import run_m4
+
 
 def main(argv: list[str] | None = None) -> int:
-    """Return zero after M4 writes its outputs; expose argparse command-line entry.
+    """Consume a trusted pickle (never unpickle untrusted input) and run M4."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--stage', required=True, choices=['m4'])
+    parser.add_argument('--m3-handoff', required=True, help='Trusted local M3 pickle')
+    parser.add_argument('--seed', required=True, type=int)
+    parser.add_argument('--output-dir', required=True)
+    parser.add_argument('--n-draws', type=int, default=500)
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO)
+    with open(args.m3_handoff, 'rb') as handle:
+        handoff = pickle.load(handle)
+    keys = ('logret', 'tbill3m', 'vix', 'first_stage', 'winners', 'frequency', 'tbill_units')
+    if not isinstance(handoff, Mapping) or any(key not in handoff for key in keys):
+        raise ValueError(f'M3 handoff must be a mapping containing {keys}')
+    run_m4(**{key: handoff[key] for key in keys}, seed=args.seed,
+           output_dir=args.output_dir, n_draws=args.n_draws)
+    return 0
 
-    Required arguments: --stage m4, --m3-handoff PATH, --seed INT, --output-dir
-    PATH. Optional --n-draws (default 500). The trusted local pickle handoff is
-    a mapping with keys logret,tbill3m,vix (Series), first_stage (dict of M3
-    FirstStageFit objects), winners (list[int] read upstream from M3 selection),
-    frequency ('daily' or 'monthly') and tbill_units ('annualized_percent' or
-    'monthly_percent'). Require every key to avoid silent unit assumptions.
-    Never unpickle untrusted inputs. Configure INFO logging, load the completed
-    M3 artifact once, and invoke bhvrp.m4.run_m4 with these explicit arguments.
-    Do not rerun M3, overwrite existing selection code or invent an undocumented
-    M3 callable. The stage is composable after M3 either by this handoff CLI
-    or by calling run_m4 directly in an existing Python study workflow.
-    """
-    raise NotImplementedError
+
+if __name__ == '__main__':
+    raise SystemExit(main())
