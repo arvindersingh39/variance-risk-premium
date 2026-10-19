@@ -1,27 +1,18 @@
-"""Study command-line entrypoint with a post-forecasting selection step."""
-import argparse
-from pathlib import Path
-import pandas as pd
-from bhvrp.selection import write_selection_csvs
-
+"""Run the M4 stage after an existing M3 handoff has been produced."""
 
 def main(argv: list[str] | None = None) -> int:
-    """Consume the prepared daily forecasting-stage frame and run selection.
+    """Return zero after M4 writes its outputs; expose argparse command-line entry.
 
-    Prepared feature inputs must preserve endpoint provenance or the original
-    daily grid; raw M1 frames are converted through the existing zoo pipeline.
+    Required arguments: --stage m4, --m3-handoff PATH, --seed INT, --output-dir
+    PATH. Optional --n-draws (default 500). The trusted local pickle handoff is
+    a mapping with keys logret,tbill3m,vix (Series), first_stage (dict of M3
+    FirstStageFit objects), winners (list[int] read upstream from M3 selection),
+    frequency ('daily' or 'monthly') and tbill_units ('annualized_percent' or
+    'monthly_percent'). Require every key to avoid silent unit assumptions.
+    Never unpickle untrusted inputs. Configure INFO logging, load the completed
+    M3 artifact once, and invoke bhvrp.m4.run_m4 with these explicit arguments.
+    Do not rerun M3, overwrite existing selection code or invent an undocumented
+    M3 callable. The stage is composable after M3 either by this handoff CLI
+    or by calling run_m4 directly in an existing Python study workflow.
     """
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--data', type=Path, required=True,
-                        help='Prepared daily forecasting frame in parquet format')
-    parser.add_argument('--out-dir', type=Path, required=True,
-                        help='Directory for the four model-selection CSVs')
-    args = parser.parse_args(argv)
-    print(f'Loading prepared forecasting frame: {args.data}', flush=True)
-    data = pd.read_parquet(args.data)
-    write_selection_csvs(data, args.out_dir)
-    return 0
-
-
-if __name__ == '__main__':
-    raise SystemExit(main())
+    raise NotImplementedError
