@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.DS_Store
+.env
+# Licensed market data and anything derived from it day by day: never commit
+data/*
+!data/README.md
+output/
+demo/
+*.parquet

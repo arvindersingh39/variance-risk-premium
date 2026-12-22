@@ -179,9 +179,9 @@ def run_study(bars: str, vix: str, tbill: str | None, out: str,
             settings=dict(min_obs=min_obs, lag=22, start_day=1, additional_start_day=1000)))
     finish('diagnostics', s)
     s = stage('figures')
-    script = Path(__file__).resolve().parents[2]/'figures'/'study_figures.py'
+    script = Path(__file__).resolve().with_name('study_figures.py')
     if not script.exists():
-        raise RuntimeError('missing dependency figures/study_figures.py.render_figures')
+        raise RuntimeError('missing dependency bhvrp/study_figures.py.render_figures')
     module_spec = importlib.util.spec_from_file_location('study_figures', script)
     module = importlib.util.module_from_spec(module_spec)
     module_spec.loader.exec_module(module)

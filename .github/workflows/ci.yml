@@ -1,0 +1,22 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0  # the secret scan reads the whole history
+      - uses: astral-sh/setup-uv@v6
+      - run: ./scripts/setup.sh
+      - name: Whole study on synthetic data
+        run: ./scripts/run_pipeline.sh --demo
+      - name: Scan for committed secrets
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
