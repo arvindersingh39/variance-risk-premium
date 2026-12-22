@@ -1,0 +1,82 @@
+{
+  "note": "DM\u2013HLN, h = 22, Newey\u2013West 44 lags, QLIKE losses; negative stat = first forecaster better",
+  "contrasts": {
+    "jump separation: Model 11 vs HAR-level": {
+      "stat": -2.1528623555707256,
+      "p": 0.031680575742303915,
+      "T": 681
+    },
+    "log estimator: HAR-log vs HAR-level": {
+      "stat": -1.3471202278829324,
+      "p": 0.178390247159457,
+      "T": 681
+    },
+    "benchmark: Model 11 vs HAR-log": {
+      "stat": -1.3076349551892208,
+      "p": 0.1914390743677624,
+      "T": 681
+    },
+    "robust weighting: WLS-HAR vs HAR-level": {
+      "stat": -1.423315439175473,
+      "p": 0.15510336576309655,
+      "T": 681
+    },
+    "WLS-HAR vs HAR-log": {
+      "stat": 0.7185461641820456,
+      "p": 0.4726674111698949,
+      "T": 681
+    },
+    "VIX\u00b2/12 vs RW22": {
+      "stat": -0.8096010123380717,
+      "p": 0.4184527262597027,
+      "T": 681
+    },
+    "ATM IV vs RW22": {
+      "stat": -1.7924474719448207,
+      "p": 0.07350572327061732,
+      "T": 681
+    },
+    "Model 11 vs RW22": {
+      "stat": -2.0980964122505976,
+      "p": 0.03626504219083695,
+      "T": 681
+    },
+    "HAR-level vs RW22": {
+      "stat": -0.7902955075679984,
+      "p": 0.4296307228527168,
+      "T": 681
+    },
+    "HAR-log vs RW22": {
+      "stat": -2.1377956877656215,
+      "p": 0.03288924662381683,
+      "T": 681
+    },
+    "WLS-HAR vs RW22": {
+      "stat": -1.4911368587798721,
+      "p": 0.136389291588826,
+      "T": 681
+    }
+  },
+  "mcs": {
+    "p_values": {
+      "RW22": 0.2905,
+      "VIX2": 0.2905,
+      "ATM": 0.2905,
+      "Model11": 0.2905,
+      "HAR_level": 0.2905,
+      "HAR_log": 0.2905,
+      "WLS_HAR": 0.2905
+    },
+    "eliminated_in_order": [],
+    "survivors": [
+      "RW22",
+      "VIX2",
+      "ATM",
+      "Model11",
+      "HAR_level",
+      "HAR_log",
+      "WLS_HAR"
+    ],
+    "alpha": 0.1
+  }
+}

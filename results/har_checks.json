@@ -1,0 +1,139 @@
+{
+  "synthetic": {
+    "har_level_recovery": {
+      "planted_population_projection": [
+        9.88331403411984,
+        0.12072696905143898,
+        0.24827467888140423,
+        0.31002519513317567
+      ],
+      "estimated": [
+        9.948246288670791,
+        0.12068205501696598,
+        0.250329862027613,
+        0.3060083248619615
+      ],
+      "max_relative_error": 0.012956592993961902,
+      "passes_10pct": true,
+      "days": 500000,
+      "note": "planted = million-day population projection (bhvrp har_sim)"
+    },
+    "har_log_recovery": {
+      "planted": [
+        0.4,
+        0.15,
+        0.3,
+        0.45
+      ],
+      "estimated": [
+        0.4060804405540792,
+        0.15254241830933712,
+        0.29843776786525156,
+        0.4464992664681755
+      ],
+      "max_relative_error": 0.016949455395580904,
+      "passes_10pct": true,
+      "s2_planted": 0.12249999999999998,
+      "s2_estimated": 0.12252423396050435,
+      "level_vs_monte_carlo_mean_ratio": 1.0000444354923002,
+      "passes_2pct": true
+    },
+    "lognormal_correction": {
+      "qlike_with": 0.061388781605508126,
+      "qlike_without": 0.06331222154401492,
+      "without_is_worse": true,
+      "mean_forecast_over_mean_realized_with": 1.000397428939823,
+      "mean_forecast_over_mean_realized_without": 0.9409504787337297,
+      "mz_with": {
+        "alpha": 0.14169101047701807,
+        "beta": 0.9939342609765044,
+        "se_beta": 0.006135313102701629,
+        "r2": 0.6692480398110314
+      },
+      "mz_without": {
+        "alpha": 0.14169101047706653,
+        "beta": 1.0567285969759008,
+        "se_beta": 0.0065229271809747425,
+        "r2": 0.6692480398110312
+      },
+      "perfect_information_mz": {
+        "alpha": 0.21222590312116374,
+        "beta": 0.988928294710235,
+        "se_beta": 0.006108572594320339,
+        "r2": 0.6692399778678348
+      },
+      "note": "Without \u00bd\u015d\u00b2 the forecast is biased low by exp(\u2212\u015d\u00b2/2); regressing realized on it gives MZ slope exp(\u015d\u00b2/2) > 1 (the plan's 'slope < 1' has the sign reversed: an under-forecast raises the slope)."
+    },
+    "wls_equals_ols_with_constant_weights": 0.0
+  },
+  "model11_loop_vs_bhvrp_max_abs_diff": 2.842170943040401e-14,
+  "har_level_vs_bhvrp_level9_beta_max_abs_diff": 3.552713678800501e-15,
+  "model11_reproduced": {
+    "qlike": 0.2179451518764412,
+    "log_rmse": 0.6006602508457574,
+    "reported_qlike": 0.2179451518764412,
+    "reported_log_rmse": 0.6006602508457574,
+    "identical": true,
+    "common_days": 681,
+    "reported_common_days": 681
+  },
+  "z_matches_run_bh_for_model11": 2.4424906541753444e-15,
+  "no_lookahead": [
+    {
+      "date": "2023-07-03",
+      "Model11": true,
+      "HAR_level": true,
+      "HAR_log": true,
+      "WLS_HAR": true
+    },
+    {
+      "date": "2024-01-17",
+      "Model11": true,
+      "HAR_level": true,
+      "HAR_log": true,
+      "WLS_HAR": true
+    },
+    {
+      "date": "2024-08-01",
+      "Model11": true,
+      "HAR_level": true,
+      "HAR_log": true,
+      "WLS_HAR": true
+    },
+    {
+      "date": "2025-02-18",
+      "Model11": true,
+      "HAR_level": true,
+      "HAR_log": true,
+      "WLS_HAR": true
+    },
+    {
+      "date": "2025-09-03",
+      "Model11": true,
+      "HAR_level": true,
+      "HAR_log": true,
+      "WLS_HAR": true
+    }
+  ],
+  "no_lookahead_all_identical": true,
+  "refits_only_on_month_starts": true,
+  "deterministic": true,
+  "csv_round_trip": true,
+  "json_round_trip": true,
+  "non_positive_forecasts": {
+    "RW22": 0,
+    "VIX2": 0,
+    "ATM": 0,
+    "Model11": 0,
+    "HAR_level": 0,
+    "HAR_log": 0,
+    "WLS_HAR": 0
+  },
+  "evaluation": {
+    "common_days": 681,
+    "first": "2023-07-03",
+    "last": "2026-03-19",
+    "blocks": 31,
+    "premium_ic_days": 556
+  }
+}
